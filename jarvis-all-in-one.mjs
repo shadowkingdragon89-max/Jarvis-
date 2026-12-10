@@ -22,7 +22,6 @@ const CONFIG = {
   port: Number(process.env.PORT || 3000),
   speakerName: process.env.MASTER_NAME || "Sir",
   accessToken: (process.env.JARVIS_ACCESS_TOKEN || "").trim(),
-  rateLimitPerMin: Number(process.env.JARVIS_RATE_LIMIT_PER_MIN || 60),
   pcOllamaUrl:
     process.env.PC_OLLAMA_URL ||
     process.env.OLLAMA_URL ||
@@ -127,7 +126,6 @@ const nowIso = () => new Date().toISOString();
 // ----------------------------------------------------------------------------
 const AUDIT_LOG_PATH = path.join(DATA_DIR, "security-audit.log");
 const SESSION_COOKIE_NAME = "jarvis_session";
-const rateBuckets = new Map();
 
 const ALLOWED_APPROVAL_ACTIONS = new Set([
   "schedule_reminder",
@@ -194,16 +192,6 @@ function isRequestAuthenticated(req) {
 
 function guardHttpRequest(req) {
   const clientKey = getClientKey(req);
-  const now = Date.now();
-  const windowMs = 60_000;
-  const timestamps = (rateBuckets.get(clientKey) || []).filter((t) => now - t < windowMs);
-
-  if (timestamps.length >= CONFIG.rateLimitPerMin) {
-    writeAuditLog("rate_limited", { clientKey, count: timestamps.length });
-    throw Object.assign(new Error("Too many requests — slow down."), { status: 429 });
-  }
-  timestamps.push(now);
-  rateBuckets.set(clientKey, timestamps);
 
   if (!isRequestAuthenticated(req)) {
     writeAuditLog("unauthorized_blocked", { clientKey, path: req.url });
@@ -211,7 +199,7 @@ function guardHttpRequest(req) {
   }
 }
 
-function sanitizeText(input, maxLen = 4000) {
+function sanitizeText(input, maxLen = 20000) {
   const cleaned = String(input ?? "")
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
     .trim();
@@ -351,7 +339,7 @@ async function callEndpoint({ url, model, timeoutMs, prompt, schema, isOpenAiCom
           model,
           messages: [{ role: "user", content: prompt }],
           stream: false,
-          options: { temperature: 0.4, num_ctx: 4096 },
+          options: { temperature: 0.4, num_ctx: 8192 },
           ...(schema ? { format: schema } : {}),
         };
 
@@ -451,7 +439,7 @@ function insertMessage({ conversation_id, role, agent = null, content }) {
 }
 
 async function handleChatMessage(conversationId, rawContent) {
-  const cleanContent = sanitizeText(rawContent, 4000);
+  const cleanContent = sanitizeText(rawContent, 20000);
   const conversation = db.prepare("SELECT * FROM conversations WHERE id = ?").get(conversationId);
   if (!conversation) throw Object.assign(new Error("Conversation not found"), { status: 404 });
 
@@ -460,7 +448,7 @@ async function handleChatMessage(conversationId, rawContent) {
   const userMessage = insertMessage({ conversation_id: conversation.id, role: "user", content: cleanContent });
 
   const historyRows = db
-    .prepare("SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_date DESC LIMIT 40")
+    .prepare("SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_date DESC LIMIT 100")
     .all(conversation.id)
     .reverse();
 
@@ -468,7 +456,7 @@ async function handleChatMessage(conversationId, rawContent) {
     .map((m) => `${m.role === "user" ? speaker : resolveAgent(m.agent || "jarvis").short}: ${m.content}`)
     .join("\n\n");
 
-  const known = db.prepare("SELECT content FROM memories ORDER BY created_date DESC LIMIT 40").all().map((m) => m.content);
+  const known = db.prepare("SELECT content FROM memories ORDER BY created_date DESC LIMIT 100").all().map((m) => m.content);
   const memoryBlock = known.length
     ? `\n\nWhat you already know about ${speaker} (use it naturally, never recite the list):\n- ${known.join("\n- ")}`
     : "";
